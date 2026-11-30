@@ -39,7 +39,7 @@ def main():
             "markets": {"sp500": [x for x in rows if x["sp"]], "ndx": [x for x in rows if x["nq"]]}}
     n = {k: len(v) for k, v in data["markets"].items()}
     print("date", date, "counts", n, "missing", len(uni) - len(rows), flush=True)
-    if not date or n["sp500"] < 400 or n["ndx"] < 80:
+    if not date or n["sp500"] < 400:  # 나스닥100이 비어도 S&P 500은 저장
         print("검사 실패: data_us.json 을 바꾸지 않습니다", flush=True)
         sys.exit(1)
     json.dump(data, open("data_us.json", "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
