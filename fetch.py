@@ -47,7 +47,7 @@ def download(symbols):
         for attempt in range(1, 4):
             try:
                 df = yf.download(batch, period="11y", interval="1d", auto_adjust=False,
-                                 group_by="ticker", progress=False, threads=True, timeout=60)
+                                 group_by="ticker", progress=False, threads=False, timeout=60)
                 if df is not None and not df.empty:
                     break
                 print(f"batch {i//40+1}: 빈 응답 (시도 {attempt})", flush=True)
@@ -106,13 +106,18 @@ def build(series, uni, now):
 
 
 def check(data):
-    # 장중에는 일부 종목의 오늘 봉이 늦게 붙을 수 있어 날짜와 상관없이 '시세가 있는 종목' 수로 검사
+    # 하루 ±30% 넘는 값은 야후 데이터 오류로 보고 그 종목만 회색(지연) 처리 — 전체 저장은 막지 않음
+    bad = []
+    for v in data["markets"].values():
+        for x in v:
+            if x["c"] is not None and abs(x["c"]) > 30:
+                bad.append(f'{x["n"]} {x["c"]}%')
+                x["c"], x["d"], x["r"] = None, None, {}
     n = {k: sum(1 for x in v if x["c"] is not None) for k, v in data["markets"].items()}
     same = {k: sum(1 for x in v if x["d"] == data["date"]) for k, v in data["markets"].items()}
     ok = bool(data["date"]) and n["kospi"] >= 120 and n["kosdaq"] >= 90 and n["etf"] >= 25
-    bad = [x["n"] for v in data["markets"].values() for x in v if x["c"] is not None and abs(x["c"]) > 30]
-    print("시세 있는 종목", n, "기준일과 같은 날짜", same, flush=True)
-    return ok and not bad, n, bad
+    print("시세 있는 종목", n, "기준일과 같은 날짜", same, "이상치 제외", bad, flush=True)
+    return ok, n, bad
 
 
 def self_test():
@@ -129,11 +134,17 @@ if __name__ == "__main__":
         self_test(); sys.exit(0)
     uni = json.load(open("universe.json", encoding="utf-8"))
     syms = [it["code"] + SUFFIX[mk] for mk, v in uni["markets"].items() for it in v]
-    data = build(download(syms), uni, dt.datetime.now(KST))
+    series = download(syms)
+    miss = [x for x in syms if x not in series]
+    if miss:
+        print("다시 받기", miss, flush=True)
+        for m in miss:
+            series.update(download([m]))
+    data = build(series, uni, dt.datetime.now(KST))
     ok, n, bad = check(data)
     print("date", data["date"], "counts", n, "bad", bad, flush=True)
     if not ok:
-        print("검사 실패: data.json 을 바꾸지 않습니다", flush=True)
+        print("검사 실패(받은 종목이 너무 적음): data.json 을 바꾸지 않습니다", flush=True)
         sys.exit(1)
     json.dump(data, open("data.json", "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
     print("data.json 저장", flush=True)
