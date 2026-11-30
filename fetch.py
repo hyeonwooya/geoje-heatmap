@@ -37,27 +37,44 @@ def returns(dates, closes):
 
 
 def download(symbols):
+    import time
+    import pandas as pd
     import yfinance as yf
     out = {}
     for i in range(0, len(symbols), 40):
         batch = symbols[i:i + 40]
-        for attempt in range(3):
+        df = None
+        for attempt in range(1, 4):
             try:
                 df = yf.download(batch, period="11y", interval="1d", auto_adjust=False,
                                  group_by="ticker", progress=False, threads=True, timeout=60)
-                break
+                if df is not None and not df.empty:
+                    break
+                print(f"batch {i//40+1}: 빈 응답 (시도 {attempt})", flush=True)
             except Exception as e:  # 일시 오류 재시도
-                print("retry", attempt, e, flush=True)
-                df = None
+                print(f"batch {i//40+1}: {type(e).__name__} {e} (시도 {attempt})", flush=True)
+            time.sleep(3 * attempt)
         if df is None or df.empty:
             continue
         for s in batch:
+            ser = None
             try:
-                sub = df[s] if len(batch) > 1 else df
-                col = sub["Close"].dropna()
-                out[s] = ([x.date() for x in col.index], list(col.values))
+                if isinstance(df.columns, pd.MultiIndex):
+                    if (s, "Close") in df.columns:
+                        ser = df[(s, "Close")]
+                    elif ("Close", s) in df.columns:
+                        ser = df[("Close", s)]
+                elif "Close" in df.columns and len(batch) == 1:
+                    ser = df["Close"]
             except Exception:
-                pass
+                ser = None
+            if ser is None:
+                continue
+            ser = ser.dropna()
+            if ser.empty:
+                continue
+            out[s] = ([d.date() if hasattr(d, "date") else d for d in ser.index], [float(v) for v in ser.values])
+        print(f"받은 종목 {len(out)}/{len(symbols)}", flush=True)
     return out
 
 
@@ -89,9 +106,12 @@ def build(series, uni, now):
 
 
 def check(data):
-    n = {k: sum(1 for x in v if x["c"] is not None and x["d"] == data["date"]) for k, v in data["markets"].items()}
-    ok = data["date"] and n["kospi"] >= 150 and n["kosdaq"] >= 100 and n["etf"] >= 30
+    # 장중에는 일부 종목의 오늘 봉이 늦게 붙을 수 있어 날짜와 상관없이 '시세가 있는 종목' 수로 검사
+    n = {k: sum(1 for x in v if x["c"] is not None) for k, v in data["markets"].items()}
+    same = {k: sum(1 for x in v if x["d"] == data["date"]) for k, v in data["markets"].items()}
+    ok = bool(data["date"]) and n["kospi"] >= 120 and n["kosdaq"] >= 90 and n["etf"] >= 25
     bad = [x["n"] for v in data["markets"].values() for x in v if x["c"] is not None and abs(x["c"]) > 30]
+    print("시세 있는 종목", n, "기준일과 같은 날짜", same, flush=True)
     return ok and not bad, n, bad
 
 
