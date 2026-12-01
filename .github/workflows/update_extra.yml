@@ -1,0 +1,35 @@
+name: Update extra prices
+
+# 한국 장중 매시간(09:20~16:20 KST) + 미국장 마감 후(06:20 KST). 시간은 UTC
+on:
+  schedule:
+    - cron: '20 0-7 * * 1-5'
+    - cron: '20 21 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: extra
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python fetch_extra.py
+      - name: Commit
+        run: |
+          git config user.name "heatmap-bot"
+          git config user.email "heatmap-bot@users.noreply.github.com"
+          git add data_extra.json
+          git diff --cached --quiet && echo "no change" && exit 0
+          git commit -m "extra $(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M KST')"
+          for i in 1 2 3; do git pull --rebase -X theirs && git push && break; sleep 10; done
