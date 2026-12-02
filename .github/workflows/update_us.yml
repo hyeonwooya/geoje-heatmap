@@ -42,8 +42,8 @@ jobs:
           end=$(TZ=Asia/Seoul date -d 'today 06:15' +%s)
           [ "$end" -le "$start" ] && end=$(TZ=Asia/Seoul date -d 'tomorrow 06:15' +%s)
           [ "$end" -gt "$stop" ] && end=$stop
-          # 한국시간 07~21시(미국장 아님)에 시작되면 한 번만 수집하고 끝
-          h=$(TZ=Asia/Seoul date +%H); if [ "$h" -ge 7 ] && [ "$h" -le 21 ]; then end=$start; fi
+                    # 한국시간 06:15~21:59(미국장 끝난 뒤)에 시작되면 한 번만 수집하고 끝
+          hm=$(TZ=Asia/Seoul date +%H%M); if [ "$hm" -ge 615 ] && [ "$hm" -lt 2200 ]; then end=$start; fi
           while true; do
             if python fetch_us.py; then
               git add us_universe.json data_us.json
