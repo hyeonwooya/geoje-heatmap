@@ -1,0 +1,230 @@
+name: Update fear greed index
+
+# 공포·탐욕 지수(미국·한국) 계산 → data_fg.json
+# 한국 히트맵 수집(15:50 끝)·미국 히트맵 수집(06:15 끝)이 끝나면 자동으로 이어서 돌고,
+# 혹시 빠질 때를 대비해 한국시간 11:35 · 16:05 · 06:40 에도 예약.
+on:
+  workflow_run:
+    workflows: ["Update heatmap data", "Update US heatmap data"]
+    types: [completed]
+  schedule:
+    - cron: '35 2 * * 1-5'
+    - cron: '5 7 * * 1-5'
+    - cron: '40 21 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fear-greed
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install yfinance pandas
+      - name: Write script
+        run: |
+          cat > fetch_fg.py <<'PY'
+          #!/usr/bin/env python3
+          """거제WM 공포·탐욕 지수 (CNN Fear & Greed 방식 응용, Yahoo Finance 일봉).
+          각 지표를 최근 1년(252거래일) 안에서의 백분위(0~100)로 바꾸고 평균 → 0 극단적 공포 ~ 100 극단적 탐욕.
+          미국 7개: 주가 모멘텀, 신고가-신저가, 상승·하락 거래량, 옵션 심리(VIX/VIX3M), 정크본드 수요, 변동성(VIX), 안전자산 수요
+          한국 6개: 코스피 모멘텀, 신고가-신저가, 상승·하락 거래량, 변동성(실현), 안전자산 수요(국고채), 원화 강세
+          사용: python fetch_fg.py  (data_fg.json 갱신) | python fetch_fg.py --self-test
+          """
+          import json, sys, math, datetime as dt
+          KST = dt.timezone(dt.timedelta(hours=9))
+          WIN = 252
+
+          def label(s):
+              if s is None: return "자료 없음"
+              return "극단적 공포" if s < 25 else "공포" if s < 45 else "중립" if s <= 55 else "탐욕" if s <= 75 else "극단적 탐욕"
+
+          def pct_rank(series):
+              """각 시점 값이 직전 WIN개(자신 포함) 안에서 몇 백분위인지 (0~100)"""
+              import pandas as pd
+              s = series.dropna()
+              return s.rolling(WIN, min_periods=120).apply(lambda w: (w[:-1] < w[-1]).sum() / (len(w) - 1) * 100 + (w[:-1] == w[-1]).sum() / (len(w) - 1) * 50, raw=True)
+
+          def download(symbols, period="3y"):
+              import time, pandas as pd, yfinance as yf
+              close, vol = {}, {}
+              for i in range(0, len(symbols), 40):
+                  batch = symbols[i:i + 40]
+                  df = None
+                  for attempt in range(3):
+                      try:
+                          df = yf.download(batch, period=period, interval="1d", auto_adjust=True, group_by="ticker",
+                                           progress=False, threads=False, timeout=60)
+                          break
+                      except Exception as e:
+                          print("download retry", attempt, e); time.sleep(5 * (attempt + 1))
+                  if df is None or df.empty: continue
+                  for s in batch:
+                      try:
+                          if isinstance(df.columns, pd.MultiIndex):
+                              lv0 = df.columns.get_level_values(0)
+                              sub = df[s] if s in lv0 else df.xs(s, axis=1, level=1)
+                          else:
+                              sub = df
+                          c = sub["Close"].astype(float); v = sub["Volume"].astype(float) if "Volume" in sub else None
+                          if c.dropna().shape[0] < 150: continue
+                          close[s] = c; vol[s] = v
+                      except Exception:
+                          continue
+                  time.sleep(1)
+              C = pd.DataFrame(close).sort_index(); V = pd.DataFrame({k: v for k, v in vol.items() if v is not None}).reindex(C.index)
+              C.index = pd.to_datetime(C.index).tz_localize(None); V.index = C.index
+              return C, V
+
+          def strength(C):
+              hi = C.rolling(WIN, min_periods=200).max(); lo = C.rolling(WIN, min_periods=200).min()
+              n = C.notna().sum(axis=1).clip(lower=1)
+              net = ((C >= hi).sum(axis=1) - (C <= lo).sum(axis=1)) / n * 100
+              return net.rolling(5, min_periods=3).mean()
+
+          def breadth(C, V):
+              d = C.diff(); V = V.reindex_like(C)
+              up = V.where(d > 0).sum(axis=1); dn = V.where(d < 0).sum(axis=1)
+              r = (up - dn) / (up + dn).replace(0, float("nan"))
+              return r.rolling(10, min_periods=5).mean() * 100
+
+          def ret(s, n=20): return (s / s.shift(n) - 1) * 100
+
+          def build(ind, specs):
+              """ind: {key: series(높을수록 탐욕)}, specs: [(key, 이름, 설명, 값표시함수)]"""
+              import pandas as pd
+              sc = {k: pct_rank(v) for k, v in ind.items() if v is not None and v.dropna().shape[0] > 150}
+              df = pd.DataFrame(sc).sort_index().ffill(limit=3)
+              idx = df.mean(axis=1, skipna=True)[df.notna().sum(axis=1) >= max(3, len(sc) - 2)].dropna()
+              if idx.empty: return None
+              last = idx.index[-1]
+              def at(days):
+                  t = last - pd.Timedelta(days=days); s = idx[idx.index <= t]
+                  return round(float(s.iloc[-1]), 1) if len(s) else None
+              items = []
+              for k, name, desc, fmt, raw in specs:
+                  if k not in sc: continue
+                  s = sc[k].dropna()
+                  if s.empty: continue
+                  v = float(s.iloc[-1]); rv = raw[k].dropna()
+                  items.append({"k": k, "name": name, "desc": desc, "score": round(v, 1), "label": label(v),
+                                "value": fmt(float(rv.iloc[-1])) if len(rv) else ""})
+              score = round(float(idx.iloc[-1]), 1)
+              return {"date": last.strftime("%Y-%m-%d"), "score": score, "label": label(score),
+                      "prev": {"1D": round(float(idx.iloc[-2]), 1) if len(idx) > 1 else None, "1W": at(7), "1M": at(30), "1Y": at(365)},
+                      "hist": [[d.strftime("%Y-%m-%d"), round(float(x), 1)] for d, x in idx.iloc[-260:].items()],
+                      "ind": items}
+
+          def us_part(dl):
+              u = json.load(open("us_universe.json"))
+              tick = [x["t"].replace(".", "-") for x in u["items"] if x.get("sp500")]
+              C, V = dl(tick)
+              M, _ = dl(["^GSPC", "^VIX", "^VIX3M", "HYG", "IEF", "TLT"])
+              g = lambda s: M[s].dropna() if s in M else None
+              spx, vix, vix3, hyg, ief, tlt = (g(s) for s in ["^GSPC", "^VIX", "^VIX3M", "HYG", "IEF", "TLT"])
+              raw = {
+                  "mom": (spx / spx.rolling(125).mean() - 1) * 100 if spx is not None else None,
+                  "str": strength(C) if C.shape[1] > 50 else None,
+                  "brd": breadth(C, V) if C.shape[1] > 50 else None,
+                  "opt": -(vix / vix3) if vix is not None and vix3 is not None else None,
+                  "junk": (ret(hyg) - ret(ief)) if hyg is not None and ief is not None else None,
+                  "vol": -(vix / vix.rolling(50).mean() - 1) * 100 if vix is not None else None,
+                  "safe": (ret(spx) - ret(tlt)) if spx is not None and tlt is not None else None,
+              }
+              show = dict(raw)
+              if raw["opt"] is not None: show["opt"] = -raw["opt"]
+              if raw["vol"] is not None: show["vol"] = vix
+              f = lambda u, p=1, sign=True: (lambda x: (("+" if sign and x > 0 else "") + f"{x:.{p}f}{u}"))
+              specs = [("mom", "주가 모멘텀", "S&P 500이 125일 이동평균보다 얼마나 위·아래인지", f("%"), show),
+                       ("str", "신고가 vs 신저가", "S&P 500 종목 중 52주 신고가 − 신저가 비율(5일 평균)", f("%p"), show),
+                       ("brd", "상승·하락 거래량", "오른 종목 거래량 − 내린 종목 거래량 비율(10일 평균)", f("%"), show),
+                       ("opt", "옵션 심리", "VIX ÷ VIX3M (1보다 크면 단기 공포↑) — 풋/콜 비율 대용", f("", 2, False), show),
+                       ("junk", "정크본드 수요", "하이일드(HYG) − 국채(IEF) 20일 수익률 차", f("%p", 2), show),
+                       ("vol", "변동성 (VIX)", "VIX가 50일 평균보다 높으면 공포", f("", 2, False), show),
+                       ("safe", "안전자산 수요", "주식(S&P 500) − 장기국채(TLT) 20일 수익률 차", f("%p"), show)]
+              return build({k: v for k, v in raw.items()}, specs)
+
+          def kr_part(dl):
+              u = json.load(open("universe.json"))["markets"]["kospi"]
+              C, V = dl([x["code"] + ".KS" for x in u])
+              M, _ = dl(["^KS11", "148070.KS", "KRW=X"])
+              g = lambda s: M[s].dropna() if s in M else None
+              ks, bond, fx = g("^KS11"), g("148070.KS"), g("KRW=X")
+              rv = ks.pct_change().rolling(20).std() * math.sqrt(252) * 100 if ks is not None else None
+              raw = {
+                  "mom": (ks / ks.rolling(125).mean() - 1) * 100 if ks is not None else None,
+                  "str": strength(C) if C.shape[1] > 50 else None,
+                  "brd": breadth(C, V) if C.shape[1] > 50 else None,
+                  "vol": -rv if rv is not None else None,
+                  "safe": (ret(ks) - ret(bond)) if ks is not None and bond is not None else None,
+                  "fx": -ret(fx) if fx is not None else None,
+              }
+              show = dict(raw)
+              if rv is not None: show["vol"] = rv
+              if fx is not None: show["fx"] = fx
+              f = lambda u, p=1, sign=True: (lambda x: (("+" if sign and x > 0 else "") + f"{x:.{p}f}{u}"))
+              specs = [("mom", "코스피 모멘텀", "코스피가 125일 이동평균보다 얼마나 위·아래인지", f("%"), show),
+                       ("str", "신고가 vs 신저가", "코스피200 종목 중 52주 신고가 − 신저가 비율(5일 평균)", f("%p"), show),
+                       ("brd", "상승·하락 거래량", "오른 종목 거래량 − 내린 종목 거래량 비율(10일 평균)", f("%"), show),
+                       ("vol", "변동성", "코스피 20일 실현변동성(연율) — 높을수록 공포", f("%", 1, False), show),
+                       ("safe", "안전자산 수요", "코스피 − 국고채10년 ETF 20일 수익률 차", f("%p"), show),
+                       ("fx", "원화 흐름", "원/달러 환율 — 20일간 원화 약세(환율↑)면 공포", lambda x: f"{x:,.1f}원", show)]
+              return build(raw, specs)
+
+          def main(dl=download):
+              out = {"updatedAt": dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M KST"),
+                     "method": "각 지표의 최근 1년 백분위 평균 (CNN Fear & Greed 방식 응용, Yahoo Finance 지연 시세)"}
+              for k, fn in (("us", us_part), ("kr", kr_part)):
+                  try:
+                      r = fn(dl)
+                      if r: out[k] = r
+                  except Exception as e:
+                      print(k, "실패:", repr(e))
+              if "us" not in out and "kr" not in out:
+                  print("둘 다 실패 — 저장 안 함"); sys.exit(1)
+              try:
+                  old = json.load(open("data_fg.json"))
+                  for k in ("us", "kr"):
+                      if k not in out and k in old: out[k] = old[k]
+              except Exception:
+                  pass
+              json.dump(out, open("data_fg.json", "w"), ensure_ascii=False, separators=(",", ":"))
+              for k in ("us", "kr"):
+                  if k in out: print(k, out[k]["date"], out[k]["score"], out[k]["label"], [(i["k"], i["score"]) for i in out[k]["ind"]])
+
+          def self_test():
+              import numpy as np, pandas as pd
+              rng = np.random.default_rng(1); idx = pd.bdate_range(end="2026-12-07", periods=760)
+              def fake(syms, period="3y"):
+                  C = pd.DataFrame({s: 100 * np.exp(np.cumsum(rng.normal(0.0004, 0.015, len(idx)))) for s in syms}, index=idx)
+                  V = pd.DataFrame({s: rng.integers(1e5, 1e6, len(idx)).astype(float) for s in syms}, index=idx)
+                  return C, V
+              main(fake)
+              d = json.load(open("data_fg.json"))
+              for k in ("us", "kr"):
+                  assert 0 <= d[k]["score"] <= 100 and len(d[k]["hist"]) > 100 and len(d[k]["ind"]) >= 5, k
+              print("self-test ok")
+
+          if __name__ == "__main__":
+              self_test() if "--self-test" in sys.argv else main()
+          PY
+      - name: Fetch and commit
+        run: |
+          python fetch_fg.py
+          git config user.name "heatmap-bot"
+          git config user.email "heatmap-bot@users.noreply.github.com"
+          git add data_fg.json
+          if ! git diff --cached --quiet; then
+            git commit -m "fg $(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M KST')"
+            git pull --rebase -X theirs || git pull --rebase
+            git push || (sleep 10; git pull --rebase && git push)
+          fi
