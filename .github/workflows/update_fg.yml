@@ -1,6 +1,6 @@
 name: Update fear greed index
 
-# 공포·탐욕 지수(미국·한국) 계산 → data_fg.json
+# 공포·탐욕 지수(미국·한국) + 한국 과열도 계산 → data_fg.json
 # 한국 히트맵 수집(15:50 끝)·미국 히트맵 수집(06:15 끝)이 끝나면 자동으로 이어서 돌고,
 # 혹시 빠질 때를 대비해 한국시간 11:35 · 16:05 · 06:40 에도 예약.
 on:
@@ -99,7 +99,8 @@ jobs:
 
           def ret(s, n=20): return (s / s.shift(n) - 1) * 100
 
-          def build(ind, specs):
+          def build(ind, specs, lab=None):
+              lab = lab or label
               """ind: {key: series(높을수록 탐욕)}, specs: [(key, 이름, 설명, 값표시함수)]"""
               import pandas as pd
               sc = {k: pct_rank(v) for k, v in ind.items() if v is not None and v.dropna().shape[0] > 150}
@@ -116,13 +117,43 @@ jobs:
                   s = sc[k].dropna()
                   if s.empty: continue
                   v = float(s.iloc[-1]); rv = raw[k].dropna()
-                  items.append({"k": k, "name": name, "desc": desc, "score": round(v, 1), "label": label(v),
+                  items.append({"k": k, "name": name, "desc": desc, "score": round(v, 1), "label": lab(v),
                                 "value": fmt(float(rv.iloc[-1])) if len(rv) else ""})
               score = round(float(idx.iloc[-1]), 1)
-              return {"date": last.strftime("%Y-%m-%d"), "score": score, "label": label(score),
+              return {"date": last.strftime("%Y-%m-%d"), "score": score, "label": lab(score),
                       "prev": {"1D": round(float(idx.iloc[-2]), 1) if len(idx) > 1 else None, "1W": at(7), "1M": at(30), "1Y": at(365)},
                       "hist": [[d.strftime("%Y-%m-%d"), round(float(x), 1)] for d, x in idx.iloc[-260:].items()],
                       "ind": items}
+
+          def hlabel(s):
+              if s is None: return "자료 없음"
+              return "냉각" if s < 20 else "낮음" if s < 40 else "보통" if s < 60 else "과열 주의" if s < 80 else "과열 위험"
+
+          def rsi(s, n=14):
+              d = s.diff(); up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean(); dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+              return 100 - 100 / (1 + up / dn.replace(0, float("nan")))
+
+          def heat_part(ks, C, V):
+              """한국 과열도: 높을수록 상승 과열(고점 신호)"""
+              tv = (C * V.reindex_like(C)).sum(axis=1, min_count=50)
+              raw = {
+                  "gap20": (ks / ks.rolling(20).mean() - 1) * 100,
+                  "gap200": (ks / ks.rolling(200).mean() - 1) * 100,
+                  "rsi": rsi(ks),
+                  "high": (ks / ks.rolling(WIN, min_periods=200).max()) * 100,
+                  "above": (C > C.rolling(50, min_periods=40).mean()).sum(axis=1) / C.notna().sum(axis=1).clip(lower=1) * 100,
+                  "turn": (tv.rolling(20).mean() / tv.rolling(120).mean() - 1) * 100,
+                  "r60": ret(ks, 60),
+              }
+              f = lambda u, p=1, sign=True: (lambda x: (("+" if sign and x > 0 else "") + f"{x:.{p}f}{u}"))
+              specs = [("gap20", "단기 이격도", "코스피가 20일 이동평균보다 얼마나 위인지", f("%"), raw),
+                       ("gap200", "장기 이격도", "코스피가 200일 이동평균보다 얼마나 위인지", f("%"), raw),
+                       ("rsi", "RSI (14일)", "70 이상이면 단기 과매수", f("", 1, False), raw),
+                       ("high", "52주 고점 근접도", "코스피 ÷ 52주 최고치 (100%면 신고가)", f("%", 1, False), raw),
+                       ("above", "50일선 위 종목 비율", "코스피200 중 50일 이동평균 위에 있는 종목 비율", f("%", 0, False), raw),
+                       ("turn", "거래대금 급증", "코스피200 20일 평균 거래대금 ÷ 120일 평균", f("%"), raw),
+                       ("r60", "60일 상승률", "코스피 최근 60거래일 수익률", f("%"), raw)]
+              return build(raw, specs, hlabel)
 
           def us_part(dl):
               u = json.load(open("us_universe.json"))
@@ -178,7 +209,7 @@ jobs:
                        ("vol", "변동성", "코스피 20일 실현변동성(연율) — 높을수록 공포", f("%", 1, False), show),
                        ("safe", "안전자산 수요", "코스피 − 국고채10년 ETF 20일 수익률 차", f("%p"), show),
                        ("fx", "원화 흐름", "원/달러 환율 — 20일간 원화 약세(환율↑)면 공포", lambda x: f"{x:,.1f}원", show)]
-              return build(raw, specs)
+              return build(raw, specs), (heat_part(ks, C, V) if ks is not None and C.shape[1] > 50 else None)
 
           def main(dl=download):
               out = {"updatedAt": dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M KST"),
@@ -186,6 +217,9 @@ jobs:
               for k, fn in (("us", us_part), ("kr", kr_part)):
                   try:
                       r = fn(dl)
+                      if k == "kr":
+                          r, h = r
+                          if h: out["kr_heat"] = h
                       if r: out[k] = r
                   except Exception as e:
                       print(k, "실패:", repr(e))
@@ -193,12 +227,12 @@ jobs:
                   print("둘 다 실패 — 저장 안 함"); sys.exit(1)
               try:
                   old = json.load(open("data_fg.json"))
-                  for k in ("us", "kr"):
+                  for k in ("us", "kr", "kr_heat"):
                       if k not in out and k in old: out[k] = old[k]
               except Exception:
                   pass
               json.dump(out, open("data_fg.json", "w"), ensure_ascii=False, separators=(",", ":"))
-              for k in ("us", "kr"):
+              for k in ("us", "kr", "kr_heat"):
                   if k in out: print(k, out[k]["date"], out[k]["score"], out[k]["label"], [(i["k"], i["score"]) for i in out[k]["ind"]])
 
           def self_test():
@@ -210,7 +244,7 @@ jobs:
                   return C, V
               main(fake)
               d = json.load(open("data_fg.json"))
-              for k in ("us", "kr"):
+              for k in ("us", "kr", "kr_heat"):
                   assert 0 <= d[k]["score"] <= 100 and len(d[k]["hist"]) > 100 and len(d[k]["ind"]) >= 5, k
               print("self-test ok")
 
