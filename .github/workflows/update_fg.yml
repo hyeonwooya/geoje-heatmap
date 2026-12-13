@@ -48,6 +48,28 @@ jobs:
               if s is None: return "자료 없음"
               return "극단적 공포" if s < 25 else "공포" if s < 45 else "중립" if s <= 55 else "탐욕" if s <= 75 else "극단적 탐욕"
 
+          def cnn_us(us):
+              """CNN Business 공식 Fear & Greed 값으로 미국 점수를 바꿔 넣는다. 실패하면 예외."""
+              import urllib.request
+              req = urllib.request.Request("https://production.dataviz.cnn.io/index/fearandgreed/graphdata", headers={
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+                  "Accept": "application/json, text/plain, */*", "Referer": "https://edition.cnn.com/", "Origin": "https://edition.cnn.com"})
+              d = json.load(urllib.request.urlopen(req, timeout=30))
+              fg = d["fear_and_greed"]; s = round(float(fg["score"]), 1)
+              if not 0 <= s <= 100: raise ValueError("score 범위 밖")
+              us = dict(us or {})
+              if us.get("score") is not None and us.get("src") != "CNN": us["self_score"] = us["score"]
+              us.update({"score": s, "label": label(s), "src": "CNN"})
+              r = lambda k: round(float(fg[k]), 1) if fg.get(k) is not None else None
+              us["prev"] = {"1D": r("previous_close"), "1W": r("previous_1_week"), "1M": r("previous_1_month"), "1Y": r("previous_1_year")}
+              h = {}
+              for p in (d.get("fear_and_greed_historical") or {}).get("data") or []:
+                  h[dt.datetime.fromtimestamp(p["x"] / 1000, dt.timezone.utc).strftime("%Y-%m-%d")] = round(float(p["y"]), 1)
+              if len(h) > 50:
+                  us["hist"] = sorted(h.items()); us["hist"] = [list(x) for x in us["hist"]]
+                  us["date"] = us["hist"][-1][0]
+              return us
+
           def pct_rank(series):
               """각 시점 값이 직전 WIN개(자신 포함) 안에서 몇 백분위인지 (0~100)"""
               import pandas as pd
@@ -211,9 +233,9 @@ jobs:
                        ("fx", "원화 흐름", "원/달러 환율 — 20일간 원화 약세(환율↑)면 공포", lambda x: f"{x:,.1f}원", show)]
               return build(raw, specs), (heat_part(ks, C, V) if ks is not None and C.shape[1] > 50 else None)
 
-          def main(dl=download):
+          def main(dl=download, cnn=True):
               out = {"updatedAt": dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M KST"),
-                     "method": "각 지표의 최근 1년 백분위 평균 (CNN Fear & Greed 방식 응용, Yahoo Finance 지연 시세)"}
+                     "method": "미국: CNN Business 공식 값(실패 시 자체 산출) · 한국: 각 지표의 최근 1년 백분위 평균 (Yahoo Finance 지연 시세)"}
               for k, fn in (("us", us_part), ("kr", kr_part)):
                   try:
                       r = fn(dl)
@@ -223,6 +245,12 @@ jobs:
                       if r: out[k] = r
                   except Exception as e:
                       print(k, "실패:", repr(e))
+              if cnn:
+                  try:
+                      out["us"] = cnn_us(out.get("us")); print("CNN", out["us"]["date"], out["us"]["score"])
+                  except Exception as e:
+                      print("CNN 실패 — 자체 산출값 사용:", repr(e))
+                      if "us" in out: out["us"]["src"] = "self"
               if "us" not in out and "kr" not in out:
                   print("둘 다 실패 — 저장 안 함"); sys.exit(1)
               try:
@@ -242,7 +270,7 @@ jobs:
                   C = pd.DataFrame({s: 100 * np.exp(np.cumsum(rng.normal(0.0004, 0.015, len(idx)))) for s in syms}, index=idx)
                   V = pd.DataFrame({s: rng.integers(1e5, 1e6, len(idx)).astype(float) for s in syms}, index=idx)
                   return C, V
-              main(fake)
+              main(fake, cnn=False)
               d = json.load(open("data_fg.json"))
               for k in ("us", "kr", "kr_heat"):
                   assert 0 <= d[k]["score"] <= 100 and len(d[k]["hist"]) > 100 and len(d[k]["ind"]) >= 5, k
