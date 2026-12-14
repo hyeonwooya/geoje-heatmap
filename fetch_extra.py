@@ -19,6 +19,8 @@ for sym in symbols:
             print(sym, "빈 응답")
         else:
             new = {"p": round(float(h["Close"].iloc[-1]), 4), "d": h.index[-1].strftime("%Y-%m-%d")}
+            if len(h) >= 2:
+                new["pc"] = round(float(h["Close"].iloc[-2]), 4)   # 직전 거래일 종가 (등락률 계산용)
             prev = old.get(sym)
             if prev and prev.get("d", "") > new["d"]:
                 print(sym, "더 오래된 날짜", new["d"], "-> 기존", prev["d"], "유지")
