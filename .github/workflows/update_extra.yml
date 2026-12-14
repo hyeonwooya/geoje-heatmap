@@ -1,10 +1,12 @@
 name: Update extra prices
 
-# 한국 장중 매시간(09:20~16:20 KST) + 미국장 마감 후(06:20 KST). 시간은 UTC
+# 한국 장중 매시간(09:20~16:20 KST) + 국내 마감 직후(15:35·15:45 KST) + 미국장 마감 후(06:05·06:20 KST, 서머타임 05:05). 시간은 UTC
 on:
   schedule:
     - cron: '20 0-7 * * 1-5'
-    - cron: '20 21 * * 1-5'
+    - cron: '35,45 6 * * 1-5'
+    - cron: '5,20 21 * * 1-5'
+    - cron: '5 20 * * 1-5'
   workflow_dispatch:
 
 permissions:
