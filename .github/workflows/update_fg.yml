@@ -51,7 +51,7 @@ jobs:
           def cnn_us(us):
               """CNN Business 공식 Fear & Greed 값으로 미국 점수를 바꿔 넣는다. 실패하면 예외."""
               import urllib.request
-              req = urllib.request.Request("https://production.dataviz.cnn.io/index/fearandgreed/graphdata", headers={
+              req = urllib.request.Request("https://production.dataviz.cnn.io/index/fearandgreed/graphdata/" + (dt.date.today() - dt.timedelta(days=745)).isoformat(), headers={
                   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
                   "Accept": "application/json, text/plain, */*", "Referer": "https://edition.cnn.com/", "Origin": "https://edition.cnn.com"})
               d = json.load(urllib.request.urlopen(req, timeout=30))
@@ -144,7 +144,7 @@ jobs:
               score = round(float(idx.iloc[-1]), 1)
               return {"date": last.strftime("%Y-%m-%d"), "score": score, "label": lab(score),
                       "prev": {"1D": round(float(idx.iloc[-2]), 1) if len(idx) > 1 else None, "1W": at(7), "1M": at(30), "1Y": at(365)},
-                      "hist": [[d.strftime("%Y-%m-%d"), round(float(x), 1)] for d, x in idx.iloc[-260:].items()],
+                      "hist": [[d.strftime("%Y-%m-%d"), round(float(x), 1)] for d, x in idx.iloc[-520:].items()],
                       "ind": items}
 
           def hlabel(s):
