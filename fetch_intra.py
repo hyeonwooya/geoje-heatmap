@@ -5,6 +5,7 @@
 - us      : 미국 직전 정규장 (다우·S&P 500·나스닥·러셀 2000·필라델피아 반도체·VIX)
 - etc     : 24시간 거래 자산, 미국장 마감 시각까지 24시간 (미 국채 10년·달러인덱스·WTI·브렌트·금·비트코인·이더리움)
 - stocks  : 미국 개별 종목(data_us.json 의 S&P 500·나스닥 100 전체) 직전 정규장 10분 흐름 — 새 미국 거래일일 때만 새로 받음
+- kstocks : 국내 개별 종목(data.json 의 코스피·코스닥·ETF 전체) 직전 완료 거래일 10분 흐름 — 새 국내 거래일일 때만 새로 받음
 받기에 실패한 항목은 이전 값을 그대로 둔다."""
 import json, datetime as dt
 import pandas as pd
@@ -198,6 +199,59 @@ if ud and (not os_ or os_.get("date") != ud):
             out["stocks"] = os_
 elif os_:
     out["stocks"] = os_
+
+# ---------- 국내 개별 종목 (10분 간격, 새 국내 거래일일 때만) ----------
+ok_ = old.get("kstocks")
+kd = (out.get("kr") or {}).get("date")
+if kd and (not ok_ or ok_.get("date") != kd):
+    try:
+        kj = json.load(open("data.json"))
+        sym = {}
+        for mk, arr in kj.get("markets", {}).items():
+            for x in arr:
+                c = str(x.get("code") or "")
+                if len(c) == 6:
+                    sym[c] = c + (".KQ" if mk == "kosdaq" else ".KS")
+        yt = sorted(set(sym.values()))
+        raw = yf.download(yt, period="5d", interval="5m", auto_adjust=False, prepost=False,
+                          group_by="ticker", threads=True, progress=False)
+        dly = yf.download(yt, period="10d", interval="1d", auto_adjust=False,
+                          group_by="ticker", threads=True, progress=False)
+        tt = [f"{h:02d}:{m:02d}" for h in range(9, 16) for m in range(0, 60, 10) if f"{h:02d}:{m:02d}" <= "15:20"]
+        S = {}
+        for code, t in sym.items():
+            try:
+                c = raw[t]["Close"].dropna().tz_convert("Asia/Seoul")
+                c = c[c.index.strftime("%Y-%m-%d") == kd]
+                c = c[c.index.minute % 10 == 0]
+                c.index = c.index.strftime("%H:%M")
+                c = c[~c.index.duplicated()]
+                if len(c) < 20:
+                    continue
+                dc = dly[t]["Close"].dropna()
+                rows = [(i.strftime("%Y-%m-%d"), float(v)) for i, v in zip(dc.index, dc)]
+                prev = [v for d, v in rows if d < kd]
+                close = [v for d, v in rows if d == kd]
+                if not prev:
+                    continue
+                v = c.reindex(tt).ffill().bfill()
+                vals = [round(float(x), 2) for x in v]
+                if close:
+                    vals[-1] = round(close[-1], 2)     # 마지막 점은 그날 종가
+                S[code] = {"pc": round(prev[-1], 2), "v": vals}
+            except Exception:
+                continue
+        if len(S) > 50:
+            out["kstocks"] = {"date": kd, "t": tt, "s": S}
+            print("kstocks", kd, len(S))
+        elif ok_:
+            out["kstocks"] = ok_
+    except Exception as e:
+        print("kstocks", type(e).__name__, e)
+        if ok_:
+            out["kstocks"] = ok_
+elif ok_:
+    out["kstocks"] = ok_
 
 json.dump(out, open("data_intra.json", "w"), ensure_ascii=False, separators=(",", ":"))
 print("saved", {k: len(v.get("items", v.get("s", []))) for k, v in out.items() if isinstance(v, dict)})
