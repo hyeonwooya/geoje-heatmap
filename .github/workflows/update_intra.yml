@@ -1,6 +1,5 @@
 name: Update intraday flow
 
-# 직전 거래일 하루 흐름(5분봉) 저장. 국내 마감 후 15:50·16:30 KST, 미국 마감 후 06:15·06:50 KST(서머타임 05:15). 시간은 UTC
 on:
   schedule:
     - cron: '50 6 * * 1-5'
