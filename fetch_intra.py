@@ -6,6 +6,7 @@
 - etc     : 24시간 거래 자산, 미국장 마감 시각까지 24시간 (미 국채 10년·달러인덱스·WTI·브렌트·금·비트코인·이더리움)
 - stocks  : 미국 개별 종목(data_us.json 의 S&P 500·나스닥 100 전체) 직전 정규장 10분 흐름 — 새 미국 거래일일 때만 새로 받음
 - kstocks : 국내 개별 종목(data.json 의 코스피·코스닥·ETF 전체) 직전 완료 거래일 10분 흐름 — 새 국내 거래일일 때만 새로 받음
+- kstocks_live : 국내 장중이면 같은 종목들의 오늘 지금까지 10분 흐름 (실행할 때마다)
 받기에 실패한 항목은 이전 값을 그대로 둔다."""
 import json, datetime as dt
 import pandas as pd
@@ -252,6 +253,49 @@ if kd and (not ok_ or ok_.get("date") != kd):
             out["kstocks"] = ok_
 elif ok_:
     out["kstocks"] = ok_
+
+# ---------- 국내 개별 종목 장중 (오늘 지금까지, 10분 간격) ----------
+if out.get("kr_live"):
+    try:
+        kj = json.load(open("data.json"))
+        sym = {}
+        for mk, arr in kj.get("markets", {}).items():
+            for x in arr:
+                c = str(x.get("code") or "")
+                if len(c) == 6:
+                    sym[c] = c + (".KQ" if mk == "kosdaq" else ".KS")
+        yt = sorted(set(sym.values()))
+        raw = yf.download(yt, period="1d", interval="5m", auto_adjust=False, prepost=False,
+                          group_by="ticker", threads=True, progress=False)
+        prevc = {}
+        okk = out.get("kstocks") or {}
+        if okk.get("date") == (out.get("kr") or {}).get("date"):
+            prevc = {c: v["v"][-1] for c, v in okk.get("s", {}).items()}   # 어제 종가 = 오늘의 전일 종가
+        full = [f"{h:02d}:{m:02d}" for h in range(9, 16) for m in range(0, 60, 10) if f"{h:02d}:{m:02d}" <= "15:20"]
+        S, last = {}, "09:00"
+        for code, t in sym.items():
+            try:
+                c = raw[t]["Close"].dropna().tz_convert("Asia/Seoul")
+                c = c[c.index.strftime("%Y-%m-%d") == TODAY]
+                c = c[c.index.minute % 10 == 0]
+                c.index = c.index.strftime("%H:%M")
+                c = c[~c.index.duplicated()]
+                if len(c) < 2 or code not in prevc:
+                    continue
+                last = max(last, c.index[-1])
+                S[code] = (c, prevc[code])
+            except Exception:
+                continue
+        tt = [x for x in full if x <= last]
+        SS = {}
+        for code, (c, pc) in S.items():
+            v = c.reindex(tt).ffill().bfill()
+            SS[code] = {"pc": round(pc, 2), "v": [round(float(x), 2) for x in v]}
+        if len(SS) > 50:
+            out["kstocks_live"] = {"date": TODAY, "asOf": last, "t": tt, "s": SS}
+            print("kstocks_live", last, len(SS))
+    except Exception as e:
+        print("kstocks_live", type(e).__name__, e)
 
 json.dump(out, open("data_intra.json", "w"), ensure_ascii=False, separators=(",", ":"))
 print("saved", {k: len(v.get("items", v.get("s", []))) for k, v in out.items() if isinstance(v, dict)})
